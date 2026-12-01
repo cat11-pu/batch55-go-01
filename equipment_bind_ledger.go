@@ -2,7 +2,9 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
+	"time"
 )
 
 // 装备的绑定类型。
@@ -15,8 +17,6 @@ const (
 )
 
 var (
-	errNotImplemented = errors.New("not implemented")
-
 	// ErrInvalidInput 表示物品标识或参数不合法。
 	ErrInvalidInput = errors.New("invalid input")
 	// ErrDuplicateItem 表示物品已经登记过。
@@ -113,62 +113,290 @@ func NewBindLedger() *BindLedger {
 	return &BindLedger{items: make(map[string]*bindItem)}
 }
 
+func nowUnix() int64 {
+	return time.Now().Unix()
+}
+
+// nextEvent 生成下一条绑定事件，序号在台账内单调递增。
+// 调用方必须持有 l.mu。
+func (l *BindLedger) nextEvent(kind, bindType string) BindEvent {
+	l.seq++
+	return BindEvent{Kind: kind, BindType: bindType, Seq: l.seq}
+}
+
+// bind 把物品从 none 推进到目标绑定类型，并记下绑定时刻与事件。
+// 已经绑定的物品保持原类型，不降级也不覆盖。
+// 调用方必须持有 l.mu。
+func (l *BindLedger) bind(item *bindItem, kind, bindType string) {
+	if item.bindType != BindNone {
+		return
+	}
+	item.bindType = bindType
+	item.boundAt = nowUnix()
+	item.events = append(item.events, l.nextEvent(kind, bindType))
+}
+
 // Register 登记一件装备。
 func (l *BindLedger) Register(spec ItemSpec) error {
-	return errNotImplemented
+	if spec.ItemID == "" || spec.AccountID == "" || spec.CharacterID == "" || spec.Slot == "" ||
+		spec.Level < 0 || spec.LevelRequired < 0 {
+		return ErrInvalidInput
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.items[spec.ItemID]; ok {
+		return ErrDuplicateItem
+	}
+	item := &bindItem{
+		spec:     spec,
+		bindType: BindNone,
+		owner:    spec.CharacterID,
+	}
+	if spec.AccountBound {
+		l.bind(item, "register", BindAccount)
+	}
+	l.items[spec.ItemID] = item
+	return nil
 }
 
 // BindOnPickup 处理拾取事件。
 func (l *BindLedger) BindOnPickup(itemID string) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.items[itemID]
+	if !ok {
+		return ErrUnknownItem
+	}
+	l.bind(item, "pickup", BindPickup)
+	return nil
 }
 
 // Equip 穿戴装备。
 func (l *BindLedger) Equip(itemID string) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.items[itemID]
+	if !ok {
+		return ErrUnknownItem
+	}
+	if item.equipped {
+		return ErrAlreadyEquipped
+	}
+	if item.spec.Level < item.spec.LevelRequired {
+		return ErrLevelTooLow
+	}
+	for _, other := range l.items {
+		if other != item && other.equipped && other.owner == item.owner &&
+			other.spec.Slot == item.spec.Slot {
+			return ErrSlotConflict
+		}
+	}
+	item.equipped = true
+	l.bind(item, "equip", BindEquip)
+	return nil
 }
 
 // Unequip 卸下装备。
 func (l *BindLedger) Unequip(itemID string) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.items[itemID]
+	if !ok {
+		return ErrUnknownItem
+	}
+	if !item.equipped {
+		return ErrNotEquipped
+	}
+	item.equipped = false
+	return nil
 }
 
 // MarkUsed 处理使用事件。
 func (l *BindLedger) MarkUsed(itemID string) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.items[itemID]
+	if !ok {
+		return ErrUnknownItem
+	}
+	l.bind(item, "use", BindUse)
+	return nil
 }
 
 // BindType 返回当前绑定类型。
 func (l *BindLedger) BindType(itemID string) (string, error) {
-	return "", errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.items[itemID]
+	if !ok {
+		return "", ErrUnknownItem
+	}
+	return item.bindType, nil
 }
 
 // CanTrade 返回物品是否可以走交易。
 func (l *BindLedger) CanTrade(itemID string) (bool, error) {
-	return false, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.items[itemID]
+	if !ok {
+		return false, ErrUnknownItem
+	}
+	return item.bindType == BindNone, nil
 }
 
 // Transfer 做账号内角色间转移。
 func (l *BindLedger) Transfer(itemID, toAccount, toCharacter string) error {
-	return errNotImplemented
+	if itemID == "" || toAccount == "" || toCharacter == "" {
+		return ErrInvalidInput
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.items[itemID]
+	if !ok {
+		return ErrUnknownItem
+	}
+	if item.bindType != BindAccount {
+		return ErrNotTransferable
+	}
+	if toAccount != item.spec.AccountID {
+		return ErrCrossAccount
+	}
+	item.owner = toCharacter
+	return nil
 }
 
 // Trade 走一次跨账号交易。
 func (l *BindLedger) Trade(itemID, toAccount string) error {
-	return errNotImplemented
+	if itemID == "" || toAccount == "" {
+		return ErrInvalidInput
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.items[itemID]
+	if !ok {
+		return ErrUnknownItem
+	}
+	if item.bindType != BindNone {
+		return ErrNotTradeable
+	}
+	item.spec.AccountID = toAccount
+	item.owner = toAccount
+	return nil
 }
 
 // Audit 返回绑定审计视图。
 func (l *BindLedger) Audit(itemID string) (BindAudit, error) {
-	return BindAudit{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.items[itemID]
+	if !ok {
+		return BindAudit{}, ErrUnknownItem
+	}
+	audit := BindAudit{
+		ItemID:    item.spec.ItemID,
+		AccountID: item.spec.AccountID,
+		Owner:     item.owner,
+		BindType:  item.bindType,
+		BoundAt:   item.boundAt,
+		Equipped:  item.equipped,
+	}
+	if len(item.events) > 0 {
+		audit.Events = append([]BindEvent(nil), item.events...)
+	}
+	return audit, nil
 }
 
 // Snapshot 输出一份绑定台账快照。
 func (l *BindLedger) Snapshot() BindSnapshot {
-	return BindSnapshot{}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	snap := BindSnapshot{Version: 1}
+	ids := make([]string, 0, len(l.items))
+	for id := range l.items {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		item := l.items[id]
+		state := ItemState{
+			ItemID:        item.spec.ItemID,
+			AccountID:     item.spec.AccountID,
+			CharacterID:   item.spec.CharacterID,
+			Level:         item.spec.Level,
+			LevelRequired: item.spec.LevelRequired,
+			Slot:          item.spec.Slot,
+			BindType:      item.bindType,
+			BoundAt:       item.boundAt,
+			Equipped:      item.equipped,
+			Owner:         item.owner,
+		}
+		if len(item.events) > 0 {
+			state.Events = append([]BindEvent(nil), item.events...)
+		}
+		snap.Items = append(snap.Items, state)
+	}
+	return snap
+}
+
+func validBindType(bindType string) bool {
+	switch bindType {
+	case BindNone, BindPickup, BindEquip, BindUse, BindAccount:
+		return true
+	}
+	return false
 }
 
 // Restore 用快照替换整份台账。
 func (l *BindLedger) Restore(snap BindSnapshot) error {
-	return errNotImplemented
+	if snap.Version != 1 {
+		return ErrInvalidSnapshot
+	}
+	items := make(map[string]*bindItem, len(snap.Items))
+	var maxSeq int64
+	for _, state := range snap.Items {
+		if state.ItemID == "" || state.AccountID == "" || state.CharacterID == "" ||
+			state.Slot == "" || state.Owner == "" {
+			return ErrInvalidSnapshot
+		}
+		if state.Level < 0 || state.LevelRequired < 0 {
+			return ErrInvalidSnapshot
+		}
+		if !validBindType(state.BindType) {
+			return ErrInvalidSnapshot
+		}
+		if state.BindType == BindNone && state.BoundAt != 0 {
+			return ErrInvalidSnapshot
+		}
+		if _, ok := items[state.ItemID]; ok {
+			return ErrInvalidSnapshot
+		}
+		events := append([]BindEvent(nil), state.Events...)
+		for _, ev := range events {
+			if ev.Seq > maxSeq {
+				maxSeq = ev.Seq
+			}
+		}
+		items[state.ItemID] = &bindItem{
+			spec: ItemSpec{
+				ItemID:        state.ItemID,
+				AccountID:     state.AccountID,
+				CharacterID:   state.CharacterID,
+				Level:         state.Level,
+				LevelRequired: state.LevelRequired,
+				Slot:          state.Slot,
+				AccountBound:  state.BindType == BindAccount,
+			},
+			bindType: state.BindType,
+			boundAt:  state.BoundAt,
+			equipped: state.Equipped,
+			owner:    state.Owner,
+			events:   events,
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.items = items
+	l.seq = maxSeq
+	return nil
 }
