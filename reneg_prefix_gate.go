@@ -1,14 +1,13 @@
 package task
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 	"time"
 )
 
 var (
-	errNotImplemented = errors.New("not implemented")
-
 	// ErrInvalidConfig 表示重协商上限或最小间隔不可用。
 	ErrInvalidConfig = errors.New("invalid renegotiation config")
 	// ErrAlreadyInitialized 表示初始握手已经登记或完成。
@@ -80,53 +79,213 @@ type RenegSnapshot struct {
 type RenegPrefixGate struct {
 	cfg RenegConfig
 	mu  sync.Mutex
+
+	initialStarted bool
+	initialized    bool
+
+	clientVerify []byte
+	serverVerify []byte
+
+	renegPending bool
+	lastRenegMS  int64
+
+	stats RenegStats
 }
+
+const snapshotVersion = 1
 
 // NewRenegPrefixGate 校验配置并创建网关。
 func NewRenegPrefixGate(cfg RenegConfig) (*RenegPrefixGate, error) {
-	return &RenegPrefixGate{cfg: cfg}, errNotImplemented
+	if cfg.MaxRenegotiations <= 0 || cfg.MinIntervalMS < 0 {
+		return nil, ErrInvalidConfig
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &RenegPrefixGate{cfg: cfg}, nil
+}
+
+func (g *RenegPrefixGate) nowMillisLocked() int64 {
+	return g.cfg.Now().UnixMilli()
+}
+
+func cloneBytes(in []byte) []byte {
+	if in == nil {
+		return nil
+	}
+	return append([]byte(nil), in...)
 }
 
 // BeginInitial 登记首握手的 ClientHello。
 func (g *RenegPrefixGate) BeginInitial(hello HelloInfo) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.initialStarted {
+		return ErrAlreadyInitialized
+	}
+
+	hasMarker := hello.HasRenegotiationInfo || hello.HasSCSV || len(hello.RenegotiationInfo) > 0
+	if !hasMarker {
+		return ErrRenegUnsupported
+	}
+	if len(hello.RenegotiationInfo) > 0 {
+		return ErrRenegMismatch
+	}
+
+	g.initialStarted = true
+	return nil
 }
 
 // CompleteInitial 保存首握手的 Finished verify_data。
 func (g *RenegPrefixGate) CompleteInitial(clientFin, serverFin FinishedInfo) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.initialized {
+		return ErrAlreadyInitialized
+	}
+	if !g.initialStarted {
+		return ErrNotInitialized
+	}
+	if len(clientFin.VerifyData) == 0 || len(serverFin.VerifyData) == 0 {
+		return ErrInvalidFinished
+	}
+
+	g.clientVerify = cloneBytes(clientFin.VerifyData)
+	g.serverVerify = cloneBytes(serverFin.VerifyData)
+	g.initialized = true
+	g.stats.InitialHandshakes++
+	g.lastRenegMS = g.nowMillisLocked()
+	return nil
 }
 
 // BeginReneg 校验重协商 ClientHello 的绑定值。
 func (g *RenegPrefixGate) BeginReneg(hello HelloInfo) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !g.initialized {
+		return ErrNotInitialized
+	}
+	if g.renegPending {
+		return ErrRenegInProgress
+	}
+
+	if !hello.HasRenegotiationInfo {
+		g.stats.Aborted++
+		return ErrRenegMissingExtension
+	}
+
+	if !bytes.Equal(hello.RenegotiationInfo, g.clientVerify) {
+		g.stats.Aborted++
+		return ErrRenegMismatch
+	}
+
+	if g.stats.Renegotiations >= g.cfg.MaxRenegotiations {
+		g.stats.LimitExceeded++
+		g.stats.Aborted++
+		return ErrRenegLimit
+	}
+
+	nowMS := g.nowMillisLocked()
+	if g.cfg.MinIntervalMS > 0 && nowMS-g.lastRenegMS < int64(g.cfg.MinIntervalMS) {
+		g.stats.TooFrequent++
+		g.stats.Aborted++
+		return ErrRenegTooFrequent
+	}
+
+	g.renegPending = true
+	return nil
 }
 
 // CompleteReneg 收尾重协商并返回服务端要回带的绑定值。
 func (g *RenegPrefixGate) CompleteReneg(clientFin, serverFin FinishedInfo) ([]byte, error) {
-	return nil, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !g.renegPending {
+		return nil, ErrNoRenegInProgress
+	}
+	if len(clientFin.VerifyData) == 0 || len(serverFin.VerifyData) == 0 {
+		return nil, ErrInvalidFinished
+	}
+
+	echo := make([]byte, 0, len(g.clientVerify)+len(g.serverVerify))
+	echo = append(echo, g.clientVerify...)
+	echo = append(echo, g.serverVerify...)
+
+	g.clientVerify = cloneBytes(clientFin.VerifyData)
+	g.serverVerify = cloneBytes(serverFin.VerifyData)
+	g.renegPending = false
+	g.stats.Renegotiations++
+	g.lastRenegMS = g.nowMillisLocked()
+
+	return echo, nil
 }
 
 // RenegCount 返回已经完成的重协商次数。
 func (g *RenegPrefixGate) RenegCount() int {
-	return 0
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stats.Renegotiations
 }
 
 // Stats 返回重协商计数。
 func (g *RenegPrefixGate) Stats() RenegStats {
-	return RenegStats{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stats
 }
 
 // Snapshot 导出网关状态。
 func (g *RenegPrefixGate) Snapshot() (RenegSnapshot, error) {
-	return RenegSnapshot{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return RenegSnapshot{
+		Version:         snapshotVersion,
+		InitialStarted:  g.initialStarted,
+		Initialized:     g.initialized,
+		ClientVerify:    cloneBytes(g.clientVerify),
+		ServerVerify:    cloneBytes(g.serverVerify),
+		Count:           g.stats.Renegotiations,
+		LastRenegMS:     g.lastRenegMS,
+		RenegInProgress: g.renegPending,
+		Stats:           g.stats,
+	}, nil
 }
 
 // Restore 用快照整体替换网关状态。
 func (g *RenegPrefixGate) Restore(state RenegSnapshot) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if state.Version != snapshotVersion {
+		return ErrSnapshotVersion
+	}
+
+	g.initialStarted = state.InitialStarted
+	g.initialized = state.Initialized
+	g.clientVerify = cloneBytes(state.ClientVerify)
+	g.serverVerify = cloneBytes(state.ServerVerify)
+	g.renegPending = state.RenegInProgress
+	g.lastRenegMS = state.LastRenegMS
+	g.stats = state.Stats
+	g.stats.Renegotiations = state.Count
+	return nil
 }
 
 // Reset 清空网关状态与计数。
 func (g *RenegPrefixGate) Reset() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	g.initialStarted = false
+	g.initialized = false
+	g.clientVerify = nil
+	g.serverVerify = nil
+	g.renegPending = false
+	g.lastRenegMS = 0
+	g.stats = RenegStats{}
 }
