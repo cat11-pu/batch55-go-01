@@ -1,10 +1,15 @@
 package task
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+// sentrySnapshotVersion 是当前快照格式版本；Restore 只接受该版本。
+const sentrySnapshotVersion = 1
 
 var (
-	errNotImplemented = errors.New("not implemented")
-
 	// ErrInvalidInput 表示调用参数缺失或格式不符合约定。
 	ErrInvalidInput = errors.New("invalid input")
 	// ErrCredentialExists 表示凭据标识已经登记过。
@@ -47,67 +52,230 @@ type SentrySnapshot struct {
 	Credentials map[string]CredentialStatus
 }
 
-// CounterSentry 维护每个凭据的签名计数器高水位。
+// CounterSentry 维护每个凭据的签名计数器高水位、冻结状态与成功次数。
 type CounterSentry struct {
-	rpID string
+	mu    sync.Mutex
+	rpID  string
+	creds map[string]*CredentialStatus
 }
 
 // NewCounterSentry 为给定 RPID 创建校验器。
 func NewCounterSentry(rpID string) *CounterSentry {
-	return &CounterSentry{rpID: rpID}
+	return &CounterSentry{
+		rpID:  rpID,
+		creds: make(map[string]*CredentialStatus),
+	}
 }
 
 // Register 登记一个凭据及其初始签名计数。
 func (s *CounterSentry) Register(credentialID string, signCount uint32) error {
-	return errNotImplemented
+	if credentialID == "" {
+		return ErrInvalidInput
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.creds == nil {
+		s.creds = make(map[string]*CredentialStatus)
+	}
+	if _, exists := s.creds[credentialID]; exists {
+		return ErrCredentialExists
+	}
+
+	s.creds[credentialID] = &CredentialStatus{
+		CredentialID: credentialID,
+		HighWater:    signCount,
+	}
+	return nil
 }
 
 // Verify 校验一次断言并推进计数器水位。
+//
+// 计数比较、回退冻结写入与成功计数都在同一把锁的临界区内完成，因此冻结
+// 对并发校验立即可见，且不会出现只冻结一半的中间状态；失败校验不会抬高
+// 水位，水位只允许单调前进。
 func (s *CounterSentry) Verify(a Assertion) error {
-	return errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cred, ok := s.creds[a.CredentialID]
+	if !ok {
+		return ErrUnknownCredential
+	}
+	if a.RPID != s.rpID {
+		return ErrRPIDMismatch
+	}
+	if !a.UserPresent {
+		return ErrUserPresenceRequired
+	}
+	if cred.Frozen {
+		return ErrCredentialFrozen
+	}
+
+	if a.SignCount > cred.HighWater {
+		cred.HighWater = a.SignCount
+		cred.Asserts++
+		cred.LastUV = a.UserVerified
+		return nil
+	}
+
+	// 注册初始计数为 0 的认证器，如果后续断言始终上报 0，属于无计数器
+	// 认证器的正常形态，必须持续放行，不能判成回退。
+	if a.SignCount == cred.HighWater && cred.HighWater == 0 {
+		cred.Asserts++
+		cred.LastUV = a.UserVerified
+		return nil
+	}
+
+	// 计数等于非零水位或小于水位都是克隆/回退迹象：在同一临界区内冻结
+	// 凭据并留痕，本次调用不计入成功次数、不抬高水位。
+	cred.Frozen = true
+	cred.Reason = counterRegressReason(a.SignCount, cred.HighWater)
+	return ErrCounterRegressed
+}
+
+// counterRegressReason 生成写明计数未前进/回退的可查原因。
+func counterRegressReason(reported, highWater uint32) string {
+	if reported == highWater {
+		return fmt.Sprintf(
+			"signature counter did not advance: reported SignCount=%d equals HighWater=%d; suspected cloned authenticator",
+			reported, highWater,
+		)
+	}
+	return fmt.Sprintf(
+		"signature counter regressed backwards: reported SignCount=%d is below HighWater=%d; suspected cloned authenticator",
+		reported, highWater,
+	)
 }
 
 // Freeze 人工冻结一个凭据并记录原因。
 func (s *CounterSentry) Freeze(credentialID, reason string) error {
-	return errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cred, ok := s.creds[credentialID]
+	if !ok {
+		return ErrUnknownCredential
+	}
+	cred.Frozen = true
+	cred.Reason = reason
+	return nil
 }
 
-// Unfreeze 解除冻结，保留水位。
+// Unfreeze 解除冻结，清掉冻结标记与原因，但保留水位与成功次数。
 func (s *CounterSentry) Unfreeze(credentialID string) error {
-	return errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cred, ok := s.creds[credentialID]
+	if !ok {
+		return ErrUnknownCredential
+	}
+	cred.Frozen = false
+	cred.Reason = ""
+	return nil
 }
 
 // Status 返回凭据的当前状态。
 func (s *CounterSentry) Status(credentialID string) (CredentialStatus, bool) {
-	return CredentialStatus{}, false
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cred, ok := s.creds[credentialID]
+	if !ok {
+		return CredentialStatus{}, false
+	}
+	return *cred, true
 }
 
 // HighWater 返回凭据当前的计数水位。
 func (s *CounterSentry) HighWater(credentialID string) (uint32, bool) {
-	return 0, false
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cred, ok := s.creds[credentialID]
+	if !ok {
+		return 0, false
+	}
+	return cred.HighWater, true
 }
 
-// FreezeReason 返回冻结原因，未冻结时为空串。
+// FreezeReason 返回冻结原因；凭据未登记或未冻结时返回空串。
 func (s *CounterSentry) FreezeReason(credentialID string) string {
-	return ""
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cred, ok := s.creds[credentialID]
+	if !ok {
+		return ""
+	}
+	return cred.Reason
 }
 
 // FrozenCount 返回当前冻结的凭据数量。
 func (s *CounterSentry) FrozenCount() int {
-	return 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	count := 0
+	for _, cred := range s.creds {
+		if cred.Frozen {
+			count++
+		}
+	}
+	return count
 }
 
-// Snapshot 导出当前状态快照。
+// Snapshot 导出带版本号的状态深拷贝，包含水位、冻结标记、原因与成功次数。
 func (s *CounterSentry) Snapshot() SentrySnapshot {
-	return SentrySnapshot{}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	snap := SentrySnapshot{
+		Version:     sentrySnapshotVersion,
+		RPID:        s.rpID,
+		Credentials: make(map[string]CredentialStatus, len(s.creds)),
+	}
+	for credentialID, cred := range s.creds {
+		status := *cred
+		status.CredentialID = credentialID
+		snap.Credentials[credentialID] = status
+	}
+	return snap
 }
 
-// Restore 从快照恢复状态。
+// Restore 从快照恢复状态。只接受版本 1 且 RPID 与实例一致的快照，
+// 否则返回 ErrInvalidInput 且不改动当前状态。
 func (s *CounterSentry) Restore(snap SentrySnapshot) error {
-	return errNotImplemented
+	if snap.Version != sentrySnapshotVersion {
+		return ErrInvalidInput
+	}
+	if snap.RPID != s.rpID {
+		return ErrInvalidInput
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	restored := make(map[string]*CredentialStatus, len(snap.Credentials))
+	for credentialID, status := range snap.Credentials {
+		status.CredentialID = credentialID
+		entry := status
+		restored[credentialID] = &entry
+	}
+	s.creds = restored
+	return nil
 }
 
-// Remove 删除一个凭据及其状态。
+// Remove 删除一个凭据及其状态；删除已冻结凭据会同步减少冻结计数。
 func (s *CounterSentry) Remove(credentialID string) error {
-	return errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.creds[credentialID]; !ok {
+		return ErrUnknownCredential
+	}
+	delete(s.creds, credentialID)
+	return nil
 }
