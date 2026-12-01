@@ -2,12 +2,11 @@ package task
 
 import (
 	"errors"
+	"sync"
 	"time"
 )
 
 var (
-	errNotImplemented = errors.New("not implemented")
-
 	// ErrInvalidInput 表示参数缺失或超出约定范围。
 	ErrInvalidInput = errors.New("invalid input")
 	// ErrChainBroken 表示链上相邻证书的签发者与主体对不上，或中间证书不具备 CA 资格。
@@ -94,64 +93,311 @@ type CertSnapshot struct {
 // CertAuthenticator 用信任锚、用途与吊销状态裁决客户端证书。
 type CertAuthenticator struct {
 	cfg CertConfig
+
+	mu          sync.RWMutex
+	anchors     map[string]CertRecord
+	revocations map[string]RevocationInfo
+	bindings    map[string]string
+	cache       map[string]CacheEntry
+
+	verifications int
+	allowed       int
+	rejected      int
+	cached        int
 }
 
 // NewCertAuthenticator 按实例配置创建认证器。
 func NewCertAuthenticator(cfg CertConfig) *CertAuthenticator {
-	return &CertAuthenticator{cfg: cfg}
+	return &CertAuthenticator{
+		cfg:         cfg,
+		anchors:     make(map[string]CertRecord),
+		revocations: make(map[string]RevocationInfo),
+		bindings:    make(map[string]string),
+		cache:       make(map[string]CacheEntry),
+	}
+}
+
+const snapshotVersion = 1
+
+func (c *CertAuthenticator) now() time.Time {
+	if c.cfg.Clock != nil {
+		return c.cfg.Clock()
+	}
+	return time.Now()
+}
+
+func cloneStrings(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	dst := make([]string, len(src))
+	copy(dst, src)
+	return dst
 }
 
 // AddAnchor 登记一张信任锚。
 func (c *CertAuthenticator) AddAnchor(cert CertRecord) error {
-	return errNotImplemented
+	if cert.Fingerprint == "" || cert.Subject == "" {
+		return ErrInvalidInput
+	}
+	cert.ExtKeyUsage = cloneStrings(cert.ExtKeyUsage)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.anchors[cert.Fingerprint] = cert
+	return nil
 }
 
 // Anchor 查询一张信任锚。
 func (c *CertAuthenticator) Anchor(fingerprint string) (CertRecord, bool) {
-	return CertRecord{}, false
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	cert, ok := c.anchors[fingerprint]
+	return cert, ok
 }
 
 // Verify 对一条证书链给出认证裁决。
 func (c *CertAuthenticator) Verify(chain []CertRecord) (ChainVerdict, error) {
-	return ChainVerdict{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.verifications++
+
+	if len(chain) == 0 || chain[0].Fingerprint == "" {
+		c.rejected++
+		return ChainVerdict{}, ErrInvalidInput
+	}
+
+	now := c.now()
+	leafFP := chain[0].Fingerprint
+	_, cacheHit := c.cache[leafFP]
+	if cacheHit {
+		c.cached++
+	}
+
+	// 缓存只能省去重复构链的开销，不能跳过任何时效与状态判断。
+	for i := 0; i+1 < len(chain); i++ {
+		if chain[i].Issuer != chain[i+1].Subject || !chain[i+1].IsCA {
+			c.rejected++
+			return ChainVerdict{}, ErrChainBroken
+		}
+	}
+
+	last := chain[len(chain)-1]
+	var anchor CertRecord
+	anchorFound := false
+	for _, candidate := range c.anchors {
+		if candidate.Subject == last.Issuer {
+			anchor = candidate
+			anchorFound = true
+			break
+		}
+	}
+	if !anchorFound {
+		c.rejected++
+		return ChainVerdict{}, ErrUntrustedChain
+	}
+
+	for _, cert := range chain {
+		if now.Before(cert.NotBefore) {
+			c.rejected++
+			return ChainVerdict{}, ErrCertNotYetValid
+		}
+		if now.After(cert.NotAfter) {
+			c.rejected++
+			return ChainVerdict{}, ErrCertExpired
+		}
+	}
+
+	leaf := chain[0]
+	if !hasClientAuth(leaf.ExtKeyUsage) {
+		c.rejected++
+		return ChainVerdict{}, ErrExtKeyUsage
+	}
+
+	revocation, ok := c.revocations[leafFP]
+	if !ok {
+		c.rejected++
+		return ChainVerdict{}, ErrRevocationUnknown
+	}
+	if now.After(revocation.GraceUntil) {
+		c.rejected++
+		return ChainVerdict{}, ErrRevocationStale
+	}
+	if !now.After(revocation.ExpiresAt) && revocation.Revoked {
+		c.rejected++
+		return ChainVerdict{}, ErrCertRevoked
+	}
+
+	account := c.bindings[leafFP]
+
+	if !cacheHit {
+		c.cache[leafFP] = CacheEntry{
+			AnchorSubject: anchor.Subject,
+			GrantedAt:     now,
+		}
+	}
+	c.allowed++
+
+	return ChainVerdict{
+		Fingerprint:   leafFP,
+		Account:       account,
+		ChainLength:   len(chain),
+		AnchorSubject: anchor.Subject,
+		Cached:        cacheHit,
+	}, nil
+}
+
+func hasClientAuth(usages []string) bool {
+	for _, usage := range usages {
+		if usage == "clientAuth" {
+			return true
+		}
+	}
+	return false
 }
 
 // BindAccount 把证书指纹绑定到账号。
 func (c *CertAuthenticator) BindAccount(fingerprint, account string) error {
-	return errNotImplemented
+	if fingerprint == "" || account == "" {
+		return ErrInvalidInput
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, ok := c.bindings[fingerprint]; ok && existing != account {
+		return ErrAccountTaken
+	}
+	c.bindings[fingerprint] = account
+	return nil
 }
 
 // AccountFor 查询指纹绑定的账号。
 func (c *CertAuthenticator) AccountFor(fingerprint string) (string, bool) {
-	return "", false
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	account, ok := c.bindings[fingerprint]
+	return account, ok
 }
 
 // RevokeCache 写入一条吊销状态缓存记录。
 func (c *CertAuthenticator) RevokeCache(fingerprint string, revoked bool) error {
-	return errNotImplemented
+	if fingerprint == "" {
+		return ErrInvalidInput
+	}
+	now := c.now()
+	info := RevocationInfo{
+		Fingerprint: fingerprint,
+		Revoked:     revoked,
+		FetchedAt:   now,
+		ExpiresAt:   now.Add(c.cfg.RevocationTTL),
+		GraceUntil:  now.Add(c.cfg.RevocationTTL + c.cfg.RevocationGrace),
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.revocations[fingerprint] = info
+	return nil
 }
 
 // RevocationState 查询一条吊销状态缓存记录。
 func (c *CertAuthenticator) RevocationState(fingerprint string) (RevocationInfo, bool) {
-	return RevocationInfo{}, false
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	info, ok := c.revocations[fingerprint]
+	return info, ok
 }
 
 // Sweep 清理过期的缓存与吊销记录并返回清理数量。
 func (c *CertAuthenticator) Sweep() int {
-	return 0
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	removed := 0
+	for fingerprint, entry := range c.cache {
+		if now.After(entry.GrantedAt.Add(c.cfg.CacheTTL)) {
+			delete(c.cache, fingerprint)
+			removed++
+		}
+	}
+	for fingerprint, info := range c.revocations {
+		if now.After(info.GraceUntil) {
+			delete(c.revocations, fingerprint)
+			removed++
+		}
+	}
+	return removed
 }
 
 // Stats 返回认证与绑定计数。
 func (c *CertAuthenticator) Stats() CertStats {
-	return CertStats{}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return CertStats{
+		Verifications: c.verifications,
+		Allowed:       c.allowed,
+		Rejected:      c.rejected,
+		Cached:        c.cached,
+		Bindings:      len(c.bindings),
+	}
 }
 
 // Snapshot 导出信任锚、吊销状态、绑定与缓存。
 func (c *CertAuthenticator) Snapshot() CertSnapshot {
-	return CertSnapshot{}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	snap := CertSnapshot{
+		Version:     snapshotVersion,
+		Anchors:     make(map[string]CertRecord, len(c.anchors)),
+		Revocations: make(map[string]RevocationInfo, len(c.revocations)),
+		Bindings:    make(map[string]string, len(c.bindings)),
+		Cache:       make(map[string]CacheEntry, len(c.cache)),
+	}
+	for fingerprint, cert := range c.anchors {
+		cert.ExtKeyUsage = cloneStrings(cert.ExtKeyUsage)
+		snap.Anchors[fingerprint] = cert
+	}
+	for fingerprint, info := range c.revocations {
+		snap.Revocations[fingerprint] = info
+	}
+	for fingerprint, account := range c.bindings {
+		snap.Bindings[fingerprint] = account
+	}
+	for fingerprint, entry := range c.cache {
+		snap.Cache[fingerprint] = entry
+	}
+	return snap
 }
 
 // Restore 从快照恢复信任锚、吊销状态、绑定与缓存。
 func (c *CertAuthenticator) Restore(snap CertSnapshot) error {
-	return errNotImplemented
+	if snap.Version != snapshotVersion {
+		return ErrInvalidInput
+	}
+
+	anchors := make(map[string]CertRecord, len(snap.Anchors))
+	for fingerprint, cert := range snap.Anchors {
+		cert.ExtKeyUsage = cloneStrings(cert.ExtKeyUsage)
+		anchors[fingerprint] = cert
+	}
+	revocations := make(map[string]RevocationInfo, len(snap.Revocations))
+	for fingerprint, info := range snap.Revocations {
+		revocations[fingerprint] = info
+	}
+	bindings := make(map[string]string, len(snap.Bindings))
+	for fingerprint, account := range snap.Bindings {
+		bindings[fingerprint] = account
+	}
+	cache := make(map[string]CacheEntry, len(snap.Cache))
+	for fingerprint, entry := range snap.Cache {
+		cache[fingerprint] = entry
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.anchors = anchors
+	c.revocations = revocations
+	c.bindings = bindings
+	c.cache = cache
+	return nil
 }
