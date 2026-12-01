@@ -2,12 +2,11 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
 
 var (
-	errNotImplemented = errors.New("not implemented")
-
 	// ErrInvalidInput 表示单位标识或资源参数不合法。
 	ErrInvalidInput = errors.New("invalid input")
 	// ErrUnknownUnit 表示单位没有登记过资源池。
@@ -79,50 +78,232 @@ func NewResourcePool() *ResourcePool {
 
 // Register 登记一个单位的资源池。
 func (p *ResourcePool) Register(unit string, spec PoolSpec) error {
-	return errNotImplemented
+	if unit == "" || !validSpec(spec) {
+		return ErrInvalidInput
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.units == nil {
+		p.units = make(map[string]*unitPool)
+	}
+	if _, ok := p.units[unit]; ok {
+		return ErrDuplicateUnit
+	}
+
+	p.units[unit] = &unitPool{spec: spec}
+	return nil
 }
 
 // SetMax 调整上限。
 func (p *ResourcePool) SetMax(unit string, max int) error {
-	return errNotImplemented
+	if max < 0 {
+		return ErrInvalidInput
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pool, ok := p.units[unit]
+	if !ok {
+		return ErrUnknownUnit
+	}
+
+	pool.spec.Max = max
+	if pool.value > max {
+		pool.value = max
+	}
+	return nil
 }
 
 // SetValue 直接设置当前值。
 func (p *ResourcePool) SetValue(unit string, value int) error {
-	return errNotImplemented
+	if value < 0 {
+		return ErrInvalidInput
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pool, ok := p.units[unit]
+	if !ok {
+		return ErrUnknownUnit
+	}
+
+	if value > pool.spec.Max {
+		value = pool.spec.Max
+	}
+	pool.value = value
+	return nil
 }
 
 // Value 返回当前资源余量。
 func (p *ResourcePool) Value(unit string) (int, error) {
-	return 0, errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pool, ok := p.units[unit]
+	if !ok {
+		return 0, ErrUnknownUnit
+	}
+	return pool.value, nil
 }
 
 // Spend 以整笔为单位扣除资源。
 func (p *ResourcePool) Spend(unit string, cost int) error {
-	return errNotImplemented
+	if cost <= 0 {
+		return ErrInvalidInput
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pool, ok := p.units[unit]
+	if !ok {
+		return ErrUnknownUnit
+	}
+	if pool.value < cost {
+		return ErrInsufficient
+	}
+
+	pool.value -= cost
+	pool.spent += cost
+	return nil
 }
 
 // Tick 结算一个战斗 tick 的恢复。
 func (p *ResourcePool) Tick(units []string) error {
-	return errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	for _, unit := range units {
+		if _, ok := p.units[unit]; !ok {
+			return ErrUnknownUnit
+		}
+	}
+
+	for _, unit := range units {
+		pool := p.units[unit]
+		regen := pool.spec.RegenPerTick
+		if room := pool.spec.Max - pool.value; regen > room {
+			regen = room
+		}
+		pool.value += regen
+		pool.regen += regen
+	}
+	return nil
 }
 
 // LeaveCombat 结算一次脱战衰减。
 func (p *ResourcePool) LeaveCombat(units []string) error {
-	return errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	for _, unit := range units {
+		if _, ok := p.units[unit]; !ok {
+			return ErrUnknownUnit
+		}
+	}
+
+	for _, unit := range units {
+		pool := p.units[unit]
+		if pool.value <= pool.spec.DecayFloor {
+			continue
+		}
+
+		decay := pool.spec.DecayPerTick
+		if available := pool.value - pool.spec.DecayFloor; decay > available {
+			decay = available
+		}
+		pool.value -= decay
+		pool.decay += decay
+	}
+	return nil
 }
 
 // Stats 返回一个单位的资源池统计。
 func (p *ResourcePool) Stats(unit string) (PoolStats, error) {
-	return PoolStats{}, errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pool, ok := p.units[unit]
+	if !ok {
+		return PoolStats{}, ErrUnknownUnit
+	}
+	return PoolStats{
+		Unit:       unit,
+		Value:      pool.value,
+		Max:        pool.spec.Max,
+		SpentTotal: pool.spent,
+		RegenTotal: pool.regen,
+		DecayTotal: pool.decay,
+	}, nil
 }
 
 // Snapshot 输出一份按单位名升序排列的快照。
 func (p *ResourcePool) Snapshot() PoolSnapshot {
-	return PoolSnapshot{}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	units := make([]PoolState, 0, len(p.units))
+	for unit, pool := range p.units {
+		units = append(units, PoolState{
+			Unit:       unit,
+			Value:      pool.value,
+			Spec:       pool.spec,
+			SpentTotal: pool.spent,
+			RegenTotal: pool.regen,
+			DecayTotal: pool.decay,
+		})
+	}
+	sort.Slice(units, func(i, j int) bool {
+		return units[i].Unit < units[j].Unit
+	})
+
+	return PoolSnapshot{Version: 1, Units: units}
 }
 
 // Restore 用快照替换整份台账。
 func (p *ResourcePool) Restore(snap PoolSnapshot) error {
-	return errNotImplemented
+	if snap.Version != 1 {
+		return ErrInvalidSnapshot
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	restored := make(map[string]*unitPool, len(snap.Units))
+	for _, state := range snap.Units {
+		if state.Unit == "" ||
+			!validSpec(state.Spec) ||
+			state.Value < 0 ||
+			state.Value > state.Spec.Max ||
+			state.SpentTotal < 0 ||
+			state.RegenTotal < 0 ||
+			state.DecayTotal < 0 {
+			return ErrInvalidSnapshot
+		}
+		if _, exists := restored[state.Unit]; exists {
+			return ErrInvalidSnapshot
+		}
+		restored[state.Unit] = &unitPool{
+			spec:  state.Spec,
+			value: state.Value,
+			spent: state.SpentTotal,
+			regen: state.RegenTotal,
+			decay: state.DecayTotal,
+		}
+	}
+
+	p.units = restored
+	return nil
+}
+
+func validSpec(spec PoolSpec) bool {
+	return spec.Max >= 0 &&
+		spec.RegenPerTick >= 0 &&
+		spec.DecayPerTick >= 0 &&
+		spec.DecayFloor >= 0 &&
+		spec.DecayFloor <= spec.Max
 }
